@@ -14,22 +14,26 @@ MCP server for RunPod GPU pod management. Full lifecycle control, SSH execution,
 
 ## Quick Start
 
-### Add to Claude Code
+Requires Node.js 20 or later. The package is not published to npm, so `npx runpod-tools-mcp` does not work; use one of the two ways below.
 
-```bash
-claude mcp add runpod --scope user \
-  -e RUNPOD_API_KEY=rp_xxxxxx \
-  -- npx -y runpod-tools-mcp
-```
+### Install as a Claude Code plugin (recommended)
 
-With SSH key:
+1. Put your key in your shell profile (`~/.bashrc` or `~/.zshrc`), not in a project file:
 
-```bash
-claude mcp add runpod --scope user \
-  -e RUNPOD_API_KEY=rp_xxxxxx \
-  -e SSH_KEY_PATH=~/.ssh/id_ed25519 \
-  -- npx -y runpod-tools-mcp
-```
+   ```bash
+   export RUNPOD_API_KEY=rp_xxxxxx
+   export SSH_KEY_PATH=~/.ssh/id_ed25519   # optional, for SSH/rsync tools
+   ```
+
+2. Open a new terminal, start Claude Code, and run:
+
+   ```
+   /plugin install runpod-mcp --marketplace kyuwon-shim-ARL/runpod-mcp
+   ```
+
+3. Restart Claude Code and ask it to run `list_pods`. An empty list without an error means the setup works.
+
+The plugin ships the prebuilt bundle (`dist/runpod-mcp.mjs`), so no build step is needed.
 
 ### From source
 
@@ -39,8 +43,11 @@ cd runpod-mcp
 npm install && npm run build
 claude mcp add runpod --scope user \
   -e RUNPOD_API_KEY=rp_xxxxxx \
-  -- node /path/to/runpod-mcp/dist/index.js
+  -e SSH_KEY_PATH=~/.ssh/id_ed25519 \
+  -- node "$PWD/dist/runpod-mcp.mjs"
 ```
+
+`claude mcp add -e` stores the key in `~/.claude.json`. Never commit a key to a repository.
 
 ## Tools (19)
 
