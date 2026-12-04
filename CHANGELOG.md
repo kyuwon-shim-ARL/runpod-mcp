@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- REST calls ported from the dead `https://rest.runpod.io/v1` (NXDOMAIN — every REST tool failed
+  with `fetch failed`) to `https://api.runpod.io/v2`, the base runpodctl v3.1.1 uses. Override with
+  `RUNPOD_REST_URL`. Paths, bodies and response parsing follow runpodctl's v2 client: pod actions are
+  `POST /pods/{id}/action {"action": ...}`, create sends `image`/`gpu{id,count}`/`cpu{id,vcpuCount}`/
+  `disk`/`mounts`/`cloud`, network volume delete is `DELETE /network-volumes/{id}`, list follows cursor
+  pagination. v2 responses are mapped back onto the existing `Pod` fields. Not mappable in v2:
+  `interruptible` without a bid (now refused — use a spot bid, which goes through GraphQL),
+  `supportPublicIp` (dropped), `lastStatusChange` (absent, so `cleanup_stale_pods` skips EXITED pods).
 - `getRsyncArgs`: replaced the tar-only `--no-same-owner`/`--no-same-group` with rsync's real
   `--no-owner`/`--no-group`. Every `upload_files`/`download_files` call aborted with
   `rsync: --no-same-group: unknown option` (the earlier EXP-046 fix removed only one of the two).

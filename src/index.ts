@@ -5,7 +5,7 @@ import { z } from "zod";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { RunPodClient, spawnAsync } from "./api.js";
+import { RunPodClient, spawnAsync, REST_BASE_URL } from "./api.js";
 import type { Pod } from "./types.js";
 import { safeTool, text, errorResult } from "./tool-helpers.js";
 import type { ToolResult } from "./tool-helpers.js";
@@ -47,7 +47,7 @@ let client: RunPodClient | null = null;
 if (API_KEY) {
   client = new RunPodClient({
     apiKey: API_KEY,
-    restBaseUrl: "https://rest.runpod.io/v1",
+    restBaseUrl: REST_BASE_URL,
     graphqlUrl: "https://api.runpod.io/graphql",
     sshKeyPath: process.env.SSH_KEY_PATH,
   });

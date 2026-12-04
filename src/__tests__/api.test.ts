@@ -8,7 +8,7 @@ vi.stubGlobal("fetch", mockFetch);
 function makeClient() {
   return new RunPodClient({
     apiKey: "rp_test123",
-    restBaseUrl: "https://rest.runpod.io/v1",
+    restBaseUrl: "https://api.runpod.io/v2",
     graphqlUrl: "https://api.runpod.io/graphql",
     sshKeyPath: "/tmp/test_key",
   });
@@ -29,147 +29,332 @@ beforeEach(() => {
   mockFetch.mockReset();
 });
 
-// ── REST API ──
+// ── REST API (v2) ──
 
-describe("restRequest", () => {
-  it("listPods returns normalized pods", async () => {
-    const pods = [
-      { id: "pod1", name: "test", desiredStatus: "RUNNING", portMappings: { "22/tcp": 10022 } },
-    ];
-    mockFetch.mockResolvedValueOnce(jsonResponse(pods));
+const BASE = "https://api.runpod.io/v2";
 
-    const client = makeClient();
-    const result = await client.listPods();
+/** The [url, method, parsed body] of the n-th fetch call. */
+function call(n: number): { url: string; method: string; body: unknown } {
+  const [url, init] = mockFetch.mock.calls[n];
+  return { url, method: init.method, body: init.body === undefined ? undefined : JSON.parse(init.body) };
+}
 
+// A v2 pod as runpodctl internal/api/pods_v2.go v2Pod decodes it.
+const V2_GPU_POD = {
+  id: "pod1",
+  name: "test",
+  status: "RUNNING",
+  image: "img:1",
+  gpu: { id: "NVIDIA A40", count: 2, vcpuCount: 16, memory: 100 },
+  disk: 50,
+  mounts: { persistent: { size: 20, path: "/workspace" } },
+  ports: ["22/tcp"],
+  cost: 0.8,
+  env: { A: "1" },
+  dataCenterId: "EU-RO-1",
+  runtime: {
+    uptime: 3600,
+    ports: [
+      { ip: "1.2.3.4", private: 22, public: 10022, type: "tcp" },
+      { ip: "100.65.17.95", private: 8888, public: 60476, type: "http" },
+    ],
+  },
+};
+
+describe("REST base URL", () => {
+  it("defaults to api.runpod.io/v2 (rest.runpod.io/v1 is dead)", async () => {
+    const { REST_BASE_URL } = await import("../api.js");
+    expect(REST_BASE_URL).toBe("https://api.runpod.io/v2");
+  });
+});
+
+describe("restRequest (v2)", () => {
+  it("listPods: GET /pods, maps v2 fields onto the MCP Pod shape", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ pods: [V2_GPU_POD], pagination: { hasNextPage: false, nextCursor: null } }));
+
+    const result = await makeClient().listPods();
+
+    expect(call(0)).toEqual({ url: `${BASE}/pods`, method: "GET", body: undefined });
+    expect(mockFetch.mock.calls[0][1].headers).toEqual(expect.objectContaining({ Authorization: "Bearer rp_test123" }));
     expect(result).toHaveLength(1);
-    expect(result[0].portMappings).toEqual({ "22": 10022 });
-    expect(mockFetch).toHaveBeenCalledWith(
-      "https://rest.runpod.io/v1/pods",
-      expect.objectContaining({
-        method: "GET",
-        headers: expect.objectContaining({
-          Authorization: "Bearer rp_test123",
-        }),
-      })
-    );
+    const pod = result[0];
+    expect(pod).toMatchObject({
+      id: "pod1",
+      name: "test",
+      desiredStatus: "RUNNING",
+      imageName: "img:1",
+      gpu: { id: "NVIDIA A40", displayName: "NVIDIA A40", count: 2 },
+      vcpuCount: 16,
+      memoryInGb: 100,
+      containerDiskInGb: 50,
+      volumeInGb: 20,
+      volumeMountPath: "/workspace",
+      ports: ["22/tcp"],
+      costPerHr: 0.8,
+      env: { A: "1" },
+      publicIp: "1.2.3.4",
+      // only published tcp ports on a public address (the http port is on the CGNAT proxy range)
+      portMappings: { "22": 10022 },
+    });
+    expect(pod.lastStatusChange).toBeUndefined(); // v2 has no lastStatusChange
+    expect(Date.now() - new Date(pod.lastStartedAt!).getTime()).toBeGreaterThanOrEqual(3600_000 - 5_000);
   });
 
-  it("getPod returns a single normalized pod", async () => {
-    const pod = { id: "pod1", name: "test", desiredStatus: "RUNNING", portMappings: { "22/tcp": 10022 } };
-    mockFetch.mockResolvedValueOnce(jsonResponse(pod));
+  it("listPods follows v2 cursor pagination", async () => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ pods: [{ id: "a", name: "a", status: "RUNNING" }], pagination: { hasNextPage: true, nextCursor: "c1" } }))
+      .mockResolvedValueOnce(jsonResponse({ pods: [{ id: "b", name: "b", status: "EXITED" }], pagination: { hasNextPage: false, nextCursor: null } }));
 
-    const client = makeClient();
-    const result = await client.getPod("pod1");
+    const result = await makeClient().listPods();
 
-    expect(result.id).toBe("pod1");
-    expect(result.portMappings).toEqual({ "22": 10022 });
+    expect(result.map((p) => [p.id, p.desiredStatus])).toEqual([["a", "RUNNING"], ["b", "EXITED"]]);
+    expect(call(1)).toEqual({ url: `${BASE}/pods?cursor=c1`, method: "GET", body: undefined });
+  });
+
+  it("listPods refuses a repeated cursor instead of looping", async () => {
+    mockFetch.mockImplementation(async () => jsonResponse({ pods: [], pagination: { hasNextPage: true, nextCursor: "same" } }));
+    await expect(makeClient().listPods()).rejects.toThrow(/repeated/);
+  });
+
+  it("getPod: GET /pods/{id}; PROVISIONING/STARTING report as desiredStatus RUNNING (runpodctl legacyDesiredStatus)", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "pod1", name: "t", status: "STARTING", runtime: null }));
+
+    const pod = await makeClient().getPod("pod1");
+
+    expect(call(0)).toEqual({ url: `${BASE}/pods/pod1`, method: "GET", body: undefined });
+    expect(pod.desiredStatus).toBe("RUNNING");
+    expect(pod.publicIp).toBeUndefined();
+    expect(pod.portMappings).toBeUndefined();
+  });
+
+  it("getPod: an ssh port on a private/CGNAT address is not reported as publicIp", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({
+      id: "p", name: "t", status: "RUNNING",
+      runtime: { uptime: 5, ports: [{ ip: "100.65.17.95", private: 22, public: 60476, type: "tcp" }] },
+    }));
+    const pod = await makeClient().getPod("p");
+    expect(pod.publicIp).toBeUndefined();
+    expect(makeClient().getSshArgs(pod)).toBeNull();
+  });
+
+  it("getPod: maps a CPU pod and a network-volume mount", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({
+      id: "c1", name: "cpu", status: "EXITED",
+      cpu: { id: "cpu3g", vcpuCount: 2, memory: 8 },
+      mounts: { network: [{ volumeId: "nv1", path: "/workspace" }] },
+    }));
+    const pod = await makeClient().getPod("c1");
+    expect(pod).toMatchObject({ desiredStatus: "EXITED", cpuFlavorId: "cpu3g", vcpuCount: 2, memoryInGb: 8, networkVolumeId: "nv1", volumeMountPath: "/workspace" });
+    expect(pod.gpu).toBeUndefined();
+  });
+
+  it("rejects an empty pod id before any request (v2 would redirect it to the collection)", async () => {
+    await expect(makeClient().deletePod("")).rejects.toThrow(/invalid resource id/);
+    await expect(makeClient().getPod("../x")).rejects.toThrow(/invalid resource id/);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("does not follow redirects", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "pod1", name: "t", status: "RUNNING" }));
+    await makeClient().getPod("pod1");
+    expect(mockFetch.mock.calls[0][1].redirect).toBe("manual");
   });
 
   it("throws on HTTP error with status and body", async () => {
     mockFetch.mockResolvedValueOnce(errorResponse(401, "Unauthorized"));
-
-    const client = makeClient();
-    await expect(client.listPods()).rejects.toThrow("RunPod REST API GET /pods: 401 Unauthorized");
+    await expect(makeClient().listPods()).rejects.toThrow("RunPod REST API GET /pods: 401 Unauthorized");
   });
 
   it("throws on 500 server error", async () => {
     mockFetch.mockResolvedValueOnce(errorResponse(500, "Internal Server Error"));
-
-    const client = makeClient();
-    await expect(client.getPod("pod1")).rejects.toThrow("RunPod REST API GET /pods/pod1: 500 Internal Server Error");
+    await expect(makeClient().getPod("pod1")).rejects.toThrow("RunPod REST API GET /pods/pod1: 500 Internal Server Error");
   });
 
-  it("createPod sends correct body", async () => {
-    const createdPod = { id: "new-pod", name: "my-pod", desiredStatus: "CREATED" };
-    mockFetch.mockResolvedValueOnce(jsonResponse(createdPod));
+  it("createPod (GPU): POST /pods with the exact v2 body", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "new-pod", name: "my-pod", status: "PROVISIONING", cost: 0.44 }));
 
-    const client = makeClient();
-    const result = await client.createPod({
+    const result = await makeClient().createPod({
       name: "my-pod",
       imageName: "runpod/pytorch:2.1.0",
       gpuTypeIds: ["NVIDIA GeForce RTX 3090"],
       gpuCount: 1,
+      sshPublicKey: "ssh-ed25519 AAAA",
+      env: { FOO: "bar" },
+      dataCenterIds: ["US-TX-3"],
     });
 
-    expect(result.id).toBe("new-pod");
-    const callBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(callBody.name).toBe("my-pod");
-    expect(callBody.gpuTypeIds).toEqual(["NVIDIA GeForce RTX 3090"]);
-    expect(callBody.computeType).toBeUndefined();
-    expect(callBody.cpuFlavorIds).toBeUndefined();
+    expect(result).toMatchObject({ id: "new-pod", desiredStatus: "RUNNING", costPerHr: 0.44 });
+    expect(call(0)).toEqual({
+      url: `${BASE}/pods`,
+      method: "POST",
+      body: {
+        name: "my-pod",
+        image: "runpod/pytorch:2.1.0",
+        disk: 50,
+        ports: ["22/tcp"],
+        env: { FOO: "bar", SSH_PUBLIC_KEY: "ssh-ed25519 AAAA" },
+        startSsh: true,
+        cloud: "COMMUNITY",
+        mounts: { persistent: { size: 20, path: "/workspace" } },
+        dataCenterIds: ["US-TX-3"],
+        gpu: { id: "NVIDIA GeForce RTX 3090", count: 1 },
+      },
+    });
   });
 
-  it("createPod (CPU) sends CPU-specific body and omits gpuTypeIds", async () => {
-    const createdPod = { id: "cpu-pod", name: "cpu-job", desiredStatus: "CREATED" };
-    mockFetch.mockResolvedValueOnce(jsonResponse(createdPod));
+  it("createPod (GPU): network volume replaces the pod volume; dockerArgs → cmd; cloud ALL → no cloud field", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
 
-    const client = makeClient();
-    const result = await client.createPod({
+    await makeClient().createPod({
+      name: "n",
+      imageName: "img",
+      gpuTypeIds: ["NVIDIA A40"],
+      gpuCount: 4,
+      volumeInGb: 20,
+      networkVolumeId: "nv-1",
+      dockerArgs: `bash -c "sleep infinity"`,
+      cloudType: "ALL",
+    });
+
+    const body = call(0).body as Record<string, unknown>;
+    expect(body.mounts).toEqual({ network: [{ volumeId: "nv-1", path: "/workspace" }] });
+    expect(body.cmd).toEqual(["bash", "-c", "sleep infinity"]);
+    expect(body.gpu).toEqual({ id: "NVIDIA A40", count: 4 });
+    expect(body).not.toHaveProperty("cloud");
+    // v1 field names must not leak into the v2 body
+    for (const k of ["imageName", "gpuTypeIds", "gpuCount", "containerDiskInGb", "volumeInGb", "volumeMountPath", "networkVolumeId", "dockerArgs", "cloudType", "interruptible", "supportPublicIp", "computeType"]) {
+      expect(body).not.toHaveProperty(k);
+    }
+  });
+
+  it("createPod (GPU): a pod volume below v2's 10 GB minimum is raised to it", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
+    await makeClient().createPod({ name: "n", imageName: "img", gpuTypeIds: ["X"], volumeInGb: 5 });
+    expect((call(0).body as any).mounts).toEqual({ persistent: { size: 10, path: "/workspace" } });
+  });
+
+  it("createPod (GPU): volumeInGb 0 sends no mounts", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
+    await makeClient().createPod({ name: "n", imageName: "img", gpuTypeIds: ["X"], volumeInGb: 0 });
+    expect(call(0).body).not.toHaveProperty("mounts");
+  });
+
+  it("createPod (CPU, custom order): POST /pods with cpu {id, vcpuCount}, no gpu, no pod volume", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "cpu-pod", name: "cpu-job", status: "PROVISIONING", cpu: { id: "cpu5c", vcpuCount: 16, memory: 32 } }));
+
+    const result = await makeClient().createPod({
       name: "cpu-job",
       imageName: "ubuntu:22.04",
       computeType: "CPU",
       vcpuCount: 16,
       cpuFlavorIds: ["cpu5c", "cpu3c"],
       cpuFlavorPriority: "custom",
+      volumeInGb: 20,
+      dataCenterIds: ["EU-RO-1"],
     });
 
-    expect(result.id).toBe("cpu-pod");
-    const callBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(callBody.computeType).toBe("CPU");
-    expect(callBody.vcpuCount).toBe(16);
-    expect(callBody.cpuFlavorIds).toEqual(["cpu5c", "cpu3c"]);
-    expect(callBody.cpuFlavorPriority).toBe("custom");
-    expect(callBody.gpuTypeIds).toBeUndefined();
-    expect(callBody.gpuCount).toBeUndefined();
+    expect(result).toMatchObject({ id: "cpu-pod", cpuFlavorId: "cpu5c" });
+    expect(mockFetch).toHaveBeenCalledTimes(1); // custom order: no catalog lookup
+    expect(call(0)).toEqual({
+      url: `${BASE}/pods`,
+      method: "POST",
+      body: {
+        name: "cpu-job",
+        image: "ubuntu:22.04",
+        disk: 50,
+        ports: ["22/tcp"],
+        env: {},
+        startSsh: true,
+        cloud: "COMMUNITY",
+        dataCenterIds: ["EU-RO-1"],
+        cpu: { id: "cpu5c", vcpuCount: 16 },
+      },
+    });
   });
 
-  it("createPod (CPU) defaults vcpuCount to 2 when not provided", async () => {
-    const createdPod = { id: "cpu-pod", name: "tiny", desiredStatus: "CREATED" };
-    mockFetch.mockResolvedValueOnce(jsonResponse(createdPod));
+  it("createPod (CPU): a 400/409 refusal moves on to the next flavor", async () => {
+    mockFetch
+      .mockResolvedValueOnce(errorResponse(409, '{"detail":"There are no longer any instances available"}'))
+      .mockResolvedValueOnce(jsonResponse({ id: "cpu-pod", name: "x", status: "PROVISIONING", cpu: { id: "cpu3c" } }));
 
-    const client = makeClient();
-    await client.createPod({
-      name: "tiny",
-      imageName: "ubuntu:22.04",
-      computeType: "CPU",
-    });
+    const pod = await makeClient().createPod({ name: "x", imageName: "img", computeType: "CPU", cpuFlavorIds: ["cpu5c", "cpu3c"], cpuFlavorPriority: "custom" });
 
-    const callBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(callBody.vcpuCount).toBe(2);
-    expect(callBody.cpuFlavorIds).toBeUndefined();
-    expect(callBody.cpuFlavorPriority).toBeUndefined();
+    expect(pod.cpuFlavorId).toBe("cpu3c");
+    expect((call(0).body as any).cpu).toEqual({ id: "cpu5c", vcpuCount: 2 });
+    expect((call(1).body as any).cpu).toEqual({ id: "cpu3c", vcpuCount: 2 });
+  });
+
+  it("createPod (CPU): a 5xx stops the walk (the pod may exist — never buy a second one)", async () => {
+    mockFetch.mockResolvedValueOnce(errorResponse(502, "Bad Gateway"));
+    await expect(
+      makeClient().createPod({ name: "x", imageName: "img", computeType: "CPU", cpuFlavorIds: ["cpu5c", "cpu3c"], cpuFlavorPriority: "custom" })
+    ).rejects.toThrow("502");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("createPod (CPU, availability): orders flavors by GET /catalog/cpus stock", async () => {
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({ cpus: [{ id: "cpu5c", availability: "NONE" }, { id: "cpu3c", availability: "HIGH" }] }))
+      .mockResolvedValueOnce(jsonResponse({ id: "cpu-pod", name: "x", status: "PROVISIONING", cpu: { id: "cpu3c" } }));
+
+    await makeClient().createPod({ name: "x", imageName: "img", computeType: "CPU", cpuFlavorIds: ["cpu5c", "cpu3c"], cpuFlavorPriority: "availability" });
+
+    expect(call(0)).toEqual({ url: `${BASE}/catalog/cpus?include=AVAILABILITY&product=POD&vcpuCount=2`, method: "GET", body: undefined });
+    expect((call(1).body as any).cpu).toEqual({ id: "cpu3c", vcpuCount: 2 });
   });
 
   it("createPod (GPU) throws when gpuTypeIds is missing", async () => {
-    const client = makeClient();
-    await expect(
-      client.createPod({ name: "x", imageName: "img" })
-    ).rejects.toThrow(/gpuTypeIds/);
+    await expect(makeClient().createPod({ name: "x", imageName: "img" })).rejects.toThrow(/gpuTypeIds/);
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("deletePod sends DELETE request", async () => {
-    mockFetch.mockResolvedValueOnce(jsonResponse({}));
-
-    const client = makeClient();
-    await client.deletePod("pod1");
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      "https://rest.runpod.io/v1/pods/pod1",
-      expect.objectContaining({ method: "DELETE" })
-    );
+  it("createPod refuses interruptible (v2 has no spot field) without sending anything", async () => {
+    await expect(
+      makeClient().createPod({ name: "x", imageName: "img", gpuTypeIds: ["X"], interruptible: true })
+    ).rejects.toThrow(/interruptible/);
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("stopPod sends POST to stop endpoint", async () => {
+  it("createPod refuses more than one GPU type (v2 gpu.id is singular)", async () => {
+    await expect(makeClient().createPod({ name: "x", imageName: "img", gpuTypeIds: ["A", "B"] })).rejects.toThrow(/exactly one GPU type/);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("createPod reports an accepted create with no pod id instead of a blank pod", async () => {
     mockFetch.mockResolvedValueOnce(jsonResponse({}));
+    await expect(makeClient().createPod({ name: "x", imageName: "img", gpuTypeIds: ["X"] })).rejects.toThrow(/no pod id/);
+  });
 
+  it("deletePod: DELETE /pods/{id}", async () => {
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await makeClient().deletePod("pod1");
+    expect(call(0)).toEqual({ url: `${BASE}/pods/pod1`, method: "DELETE", body: undefined });
+  });
+
+  it.each(["stop", "start", "restart"] as const)("%sPod: POST /pods/{id}/action {action}", async (action) => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ id: "pod1", name: "t", status: "EXITED" }));
     const client = makeClient();
-    await client.stopPod("pod1");
+    if (action === "stop") await client.stopPod("pod1");
+    if (action === "start") await client.startPod("pod1");
+    if (action === "restart") await client.restartPod("pod1");
+    expect(call(0)).toEqual({ url: `${BASE}/pods/pod1/action`, method: "POST", body: { action } });
+  });
+});
 
-    expect(mockFetch).toHaveBeenCalledWith(
-      "https://rest.runpod.io/v1/pods/pod1/stop",
-      expect.objectContaining({ method: "POST" })
-    );
+describe("parseDockerArgs (runpodctl ParseDockerArgs)", () => {
+  it("uses a JSON {cmd, entrypoint} object as-is", async () => {
+    const { parseDockerArgs } = await import("../api.js");
+    expect(parseDockerArgs('{"cmd":["sleep","infinity"],"entrypoint":["/bin/sh","-c"]}')).toEqual({ cmd: ["sleep", "infinity"], entrypoint: ["/bin/sh", "-c"] });
+  });
+
+  it("shell-splits anything else into cmd", async () => {
+    const { parseDockerArgs } = await import("../api.js");
+    expect(parseDockerArgs(`python -u 'my app.py' --x "a b"`)).toEqual({ cmd: ["python", "-u", "my app.py", "--x", "a b"] });
+  });
+
+  it("falls back to a whitespace split on unbalanced quotes", async () => {
+    const { parseDockerArgs } = await import("../api.js");
+    expect(parseDockerArgs(`echo "oops`)).toEqual({ cmd: ["echo", '"oops'] });
   });
 });
 
@@ -518,15 +703,12 @@ describe("network volume methods", () => {
     expect(body.variables.input).toEqual({ name: "my-vol", size: 10, dataCenterId: "US-TX-3" });
   });
 
-  it("deleteNetworkVolume calls REST DELETE", async () => {
-    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify({})));
+  it("deleteNetworkVolume: DELETE /network-volumes/{id} (v2)", async () => {
+    mockFetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
 
-    const client = makeClient();
-    await client.deleteNetworkVolume("vol-123");
+    await makeClient().deleteNetworkVolume("vol-123");
 
-    const call = mockFetch.mock.calls[0];
-    expect(call[0]).toContain("/networkvolumes/vol-123");
-    expect(call[1].method).toBe("DELETE");
+    expect(call(0)).toEqual({ url: `${BASE}/network-volumes/vol-123`, method: "DELETE", body: undefined });
   });
 });
 
