@@ -5,7 +5,7 @@ import { z } from "zod";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { RunPodClient, spawnAsync, REST_BASE_URL } from "./api.js";
+import { RunPodClient, spawnAsync, REST_BASE_URL, RunPodRestError, isCreateRefusal } from "./api.js";
 import type { Pod } from "./types.js";
 import { safeTool, text, errorResult } from "./tool-helpers.js";
 import type { ToolResult } from "./tool-helpers.js";
@@ -87,6 +87,33 @@ function isAuthError(e: unknown): boolean {
   const msg = String((e as { message?: string })?.message ?? "");
   return /\b(401|403|unauthorized|forbidden|authentication)\b/i.test(msg);
 }
+
+/**
+ * A create that was not a definite refusal (timeout, 5xx, 429, unreadable reply,
+ * network error) may have created a billing pod: stop retrying and show any pod
+ * that already carries the requested name.
+ */
+async function uncertainCreateResult(c: RunPodClient, name: string, e: unknown): Promise<ToolResult> {
+  const cause = e instanceof RunPodRestError ? `HTTP ${e.status}` : (e as Error)?.message ?? String(e);
+  let found: string;
+  try {
+    const same = (await c.listPods()).filter((p) => p.name === name);
+    found = same.length
+      ? `Pods named "${name}" right now:\n${same.map((p) => `  - ${p.id} (${p.desiredStatus})`).join("\n")}`
+      : `No pod named "${name}" in list_pods right now (a just-created pod may appear shortly).`;
+  } catch (le) {
+    found = `Could not check: list_pods failed (${(le as Error).message}).`;
+  }
+  return errorResult(
+    new Error(
+      `create outcome uncertain for pod ${name} (${cause}) — a pod may already be billing; check list_pods before retrying\n\n${found}`
+    )
+  );
+}
+
+const COMMUNITY_SSH_NOTE =
+  "\nOn COMMUNITY cloud a pod may get no public SSH port (RunPod REST v2 cannot request a public IP); use cloudType SECURE when direct SSH is required.";
+const SPOT_NEEDS_BID = " Requires a bid price; without one, spot is refused (REST v2 has no spot field).";
 
 /**
  * Resolve the DC iteration list and (optional) network-volume note used by
@@ -285,13 +312,13 @@ server.tool(
 // ── create_pod ──
 server.tool(
   "create_pod",
-  "Create a new RunPod GPU pod. Uses REST API for on-demand, GraphQL for spot instances.",
+  "Create a new RunPod GPU pod. Uses REST API for on-demand, GraphQL for spot instances." + COMMUNITY_SSH_NOTE,
   {
     name: z.string().describe("Pod name"),
     imageName: z.string().default("runpod/pytorch:2.1.0-py3.10-cuda11.8.0-devel-ubuntu22.04").describe("Docker image"),
     gpuTypeId: z.string().describe('GPU type, e.g. "NVIDIA GeForce RTX 3090"'),
     gpuCount: z.number().default(1),
-    spot: z.boolean().default(false).describe("Use spot (interruptible) instance — cheaper but can be preempted at any time"),
+    spot: z.boolean().default(false).describe("Use spot (interruptible) instance — cheaper but can be preempted at any time." + SPOT_NEEDS_BID),
     bidPerGpu: z.number().optional().describe("Max bid per GPU for spot instances"),
     containerDiskInGb: z.number().default(50),
     volumeInGb: z.number().default(20),
@@ -449,7 +476,7 @@ async function closeReadinessGate(podId: string, passedImports: string[]): Promi
 
 server.tool(
   "create_pod_auto",
-  "Create a pod with automatic GPU selection based on stock availability. Tries GPUs in order of preference, including Low stock (worth trying). Use dryRun=true to preview GPU selection and cost estimate without creating a pod.\n⚠️ costSafetyConfirmed는 사용자가 직접 확인한 경우에만 true로 설정하세요. Claude가 자동으로 true를 설정하는 것은 엄격히 금지됩니다.",
+  "Create a pod with automatic GPU selection based on stock availability. Tries GPUs in order of preference, including Low stock (worth trying). Use dryRun=true to preview GPU selection and cost estimate without creating a pod.\n⚠️ costSafetyConfirmed는 사용자가 직접 확인한 경우에만 true로 설정하세요. Claude가 자동으로 true를 설정하는 것은 엄격히 금지됩니다." + COMMUNITY_SSH_NOTE,
   {
     name: z.string().describe("Pod name"),
     imageName: z.string().default("runpod/pytorch:2.1.0-py3.10-cuda11.8.0-devel-ubuntu22.04"),
@@ -459,10 +486,10 @@ server.tool(
       .describe("GPU types in order of preference"),
     minVram: z.number().default(12).describe("Minimum VRAM in GB"),
     gpuCount: z.number().default(1).describe("Number of GPUs per pod"),
-    spot: z.boolean().default(false).describe("Use spot (interruptible) instance — cheaper but can be preempted"),
+    spot: z.boolean().default(false).describe("Use spot (interruptible) instance — cheaper but can be preempted." + SPOT_NEEDS_BID),
     maxBidPerGpu: z.number().default(0.3).describe("Max spot bid per GPU"),
     containerDiskInGb: z.number().default(50),
-    volumeInGb: z.number().default(20),
+    volumeInGb: z.number().optional().describe("Pod volume in GB (default 20). Ignored with networkVolumeId; CPU pods get none on REST v2."),
     sshPublicKey: z.string().optional(),
     env: z.record(z.string()).optional(),
     networkVolumeId: z.string().optional().describe("Attach existing network volume. When provided, the pod is automatically created in the volume's datacenter (dcPriority is ignored)."),
@@ -502,6 +529,9 @@ server.tool(
   },
   safeTool(async (args) =>
     withReadinessLock(async () => {
+    const nvIgnoresVolumeNote = args.networkVolumeId && args.volumeInGb != null
+      ? `\nNote: volumeInGb=${args.volumeInGb} was ignored — the network volume takes the pod volume's place.`
+      : "";
     // CPU pods are exempt: CLAUDE.md's Staging Pod Pattern prescribes a cheap CPU/transfer pod
     // alongside an in-flight GPU pod. The incident this gate prevents is sibling *GPU* pods
     // sharing an undiscovered missing module — refusing staging pods would only train the
@@ -588,13 +618,17 @@ server.tool(
             ? ` (RunPod assigned ${assignedFlavor})`
             : "";
           const cpuGateBlock = await openReadinessGate(pod.id, args.imports);
+          const cpuVolumeNote = args.networkVolumeId
+            ? nvIgnoresVolumeNote
+            : "\nCPU pods have no pod volume on v2: /workspace is container disk and is lost on stop; use networkVolumeId for data that must persist.";
           return text(
-            `Auto-selected CPU pod in ${dc} (requested: ${flavorIds.join(", ")} [${flavorPriority}], ${args.vcpuCount} vCPU)${assignedNote}${volumeNote}\n${podSummary(pod)}\n\n` +
+            `Auto-selected CPU pod in ${dc} (requested: ${flavorIds.join(", ")} [${flavorPriority}], ${args.vcpuCount} vCPU)${assignedNote}${volumeNote}${cpuVolumeNote}\n${podSummary(pod)}\n\n` +
               `## Pod Metadata Stub (pass to save_pod_metadata after enriching)\n\`\`\`json\n${stub}\n\`\`\`\n\n` +
               `## Next Steps\n→ wait_for_pod(podId: "${pod.id}")\n→ save_pod_metadata({metadata: <stub above with purpose filled in>})${cpuGateBlock}`
           );
         } catch (e) {
           if (isAuthError(e)) return errorResult(e);
+          if (!isCreateRefusal(e)) return uncertainCreateResult(c, args.name, e);
           cpuFailures.push({ dc, error: (e as Error).message });
           continue;
         }
@@ -802,12 +836,13 @@ server.tool(
           });
           const gpuGateBlock = await openReadinessGate(pod.id, args.imports);
           return text(
-            `Auto-selected: ${gpu.displayName} in ${dcLabel} (stock: ${stock ?? "unknown"})${overprovisionWarning}${volumeNote}${sshWarnText}\n${podSummary(pod)}\n\n` +
+            `Auto-selected: ${gpu.displayName} in ${dcLabel} (stock: ${stock ?? "unknown"})${overprovisionWarning}${volumeNote}${nvIgnoresVolumeNote}${sshWarnText}\n${podSummary(pod)}\n\n` +
               `## Pod Metadata Stub (pass to save_pod_metadata after enriching)\n\`\`\`json\n${stub}\n\`\`\`\n\n` +
               `## Next Steps\n→ wait_for_pod(podId: "${pod.id}")\n→ save_pod_metadata({metadata: <stub above with purpose filled in>})${gpuGateBlock}`
           );
         } catch (e) {
           if (isAuthError(e)) return errorResult(e);
+          if (!isCreateRefusal(e)) return uncertainCreateResult(c, args.name, e);
           failureMatrix.push({ dc, gpu: gpu.displayName, error: (e as Error).message });
           continue;
         }
@@ -941,7 +976,7 @@ server.tool(
 // ── cleanup_stale_pods ──
 server.tool(
   "cleanup_stale_pods",
-  "Find and delete EXITED pods that have been idle longer than graceHours. Pods with 'keep' or 'persist' in their name are skipped. Use dryRun=true (default) to preview what would be deleted.",
+  "Find and delete EXITED pods that have been idle longer than graceHours. Pods with 'keep' or 'persist' in their name are skipped. Use dryRun=true (default) to preview what would be deleted. NOTE: RunPod REST v2 reports no status-change time, so idleness cannot be judged — EXITED pods are listed for manual review (id, name, cost/hr) and never auto-deleted.",
   {
     graceHours: z.number().default(2).describe("Hours since last status change before a pod is considered stale"),
     dryRun: z.boolean().default(true).describe("If true, only list stale pods without deleting"),
@@ -952,6 +987,15 @@ server.tool(
     const { stale, skipped } = filterStalePods(pods, graceHours);
 
     if (!stale.length) {
+      const exited = pods.filter((p) => p.desiredStatus === "EXITED");
+      if (exited.length && exited.every((p) => !p.lastStatusChange)) {
+        return text(
+          `Cannot judge idleness: RunPod REST v2 reports no status-change time, so nothing was deleted.\n\n` +
+            `EXITED pods for manual review (${exited.length}):\n` +
+            exited.map((p) => `  - ${p.name} (${p.id}) — $${p.costPerHr ?? "?"}/hr`).join("\n") +
+            `\n\nDelete the ones you no longer need with delete_pod.`
+        );
+      }
       return text(`No stale pods found.\n\nSkipped: ${skipped.length} pod(s)${skipped.length ? "\n" + skipped.map(s => `  - ${s.pod.name}: ${s.reason}`).join("\n") : ""}`);
     }
 
@@ -1665,7 +1709,7 @@ server.tool(
       .sort((a, b) => a.comparePrice - b.comparePrice)
       .slice(0, 10);
 
-    const pricingLabel = isSpot ? "spot" : "on-demand";
+    const pricingLabel = isSpot ? "spot" : "on-demand (spot not detectable on v2)";
     const sections: string[] = [
       "## GPU Cost Comparison\n",
       `### Current GPU: ${pod.gpu.displayName} x${pod.gpu.count}`,

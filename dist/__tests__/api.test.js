@@ -128,12 +128,31 @@ describe("restRequest (v2)", () => {
     it("rejects an empty pod id before any request (v2 would redirect it to the collection)", async () => {
         await expect(makeClient().deletePod("")).rejects.toThrow(/invalid resource id/);
         await expect(makeClient().getPod("../x")).rejects.toThrow(/invalid resource id/);
+        await expect(makeClient().deletePod(".")).rejects.toThrow(/invalid resource id/);
+        await expect(makeClient().stopPod("..")).rejects.toThrow(/invalid resource id/);
+        await expect(makeClient().deleteNetworkVolume("")).rejects.toThrow(/invalid resource id/);
         expect(mockFetch).not.toHaveBeenCalled();
     });
     it("does not follow redirects", async () => {
         mockFetch.mockResolvedValueOnce(jsonResponse({ id: "pod1", name: "t", status: "RUNNING" }));
         await makeClient().getPod("pod1");
         expect(mockFetch.mock.calls[0][1].redirect).toBe("manual");
+    });
+    it("a 3xx reply is an error, not a success", async () => {
+        mockFetch.mockResolvedValueOnce(new Response(null, { status: 302, headers: { Location: "https://api.runpod.io/v2/pods" } }));
+        await expect(makeClient().deletePod("pod1")).rejects.toThrow("RunPod REST API DELETE /pods/pod1: 302");
+    });
+    it("only tcp ports go into portMappings (an http port on a public address does not)", async () => {
+        mockFetch.mockResolvedValueOnce(jsonResponse({
+            id: "p", name: "t", status: "RUNNING",
+            runtime: { uptime: 5, ports: [
+                    { ip: "1.2.3.4", private: 8888, public: 40888, type: "http" },
+                    { ip: "1.2.3.4", private: 22, public: 40022, type: "TCP" },
+                ] },
+        }));
+        const pod = await makeClient().getPod("p");
+        expect(pod.portMappings).toEqual({ "22": 40022 });
+        expect(pod.publicIp).toBe("1.2.3.4");
     });
     it("throws on HTTP error with status and body", async () => {
         mockFetch.mockResolvedValueOnce(errorResponse(401, "Unauthorized"));
@@ -172,7 +191,7 @@ describe("restRequest (v2)", () => {
             },
         });
     });
-    it("createPod (GPU): network volume replaces the pod volume; dockerArgs → cmd; cloud ALL → no cloud field", async () => {
+    it("createPod (GPU): network volume replaces the pod volume; dockerArgs → cmd; cloud ALL tries COMMUNITY first", async () => {
         mockFetch.mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
         await makeClient().createPod({
             name: "n",
@@ -188,7 +207,8 @@ describe("restRequest (v2)", () => {
         expect(body.mounts).toEqual({ network: [{ volumeId: "nv-1", path: "/workspace" }] });
         expect(body.cmd).toEqual(["bash", "-c", "sleep infinity"]);
         expect(body.gpu).toEqual({ id: "NVIDIA A40", count: 4 });
-        expect(body).not.toHaveProperty("cloud");
+        expect(body.cloud).toBe("COMMUNITY");
+        expect(mockFetch).toHaveBeenCalledTimes(1);
         // v1 field names must not leak into the v2 body
         for (const k of ["imageName", "gpuTypeIds", "gpuCount", "containerDiskInGb", "volumeInGb", "volumeMountPath", "networkVolumeId", "dockerArgs", "cloudType", "interruptible", "supportPublicIp", "computeType"]) {
             expect(body).not.toHaveProperty(k);
@@ -256,6 +276,44 @@ describe("restRequest (v2)", () => {
         expect(call(0)).toEqual({ url: `${BASE}/catalog/cpus?include=AVAILABILITY&product=POD&vcpuCount=2`, method: "GET", body: undefined });
         expect(call(1).body.cpu).toEqual({ id: "cpu3c", vcpuCount: 2 });
     });
+    it("createPod cloud ALL: a 409 on COMMUNITY falls back to SECURE", async () => {
+        mockFetch
+            .mockResolvedValueOnce(errorResponse(409, '{"detail":"no instances"}'))
+            .mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
+        await makeClient().createPod({ name: "n", imageName: "img", gpuTypeIds: ["X"], cloudType: "ALL" });
+        expect([call(0), call(1)].map((c) => [c.method, c.url, c.body.cloud])).toEqual([
+            ["POST", `${BASE}/pods`, "COMMUNITY"],
+            ["POST", `${BASE}/pods`, "SECURE"],
+        ]);
+    });
+    it("createPod cloud ALL (CPU): every flavor on COMMUNITY, then on SECURE", async () => {
+        mockFetch
+            .mockResolvedValueOnce(errorResponse(400, "{}"))
+            .mockResolvedValueOnce(errorResponse(409, "{}"))
+            .mockResolvedValueOnce(errorResponse(409, "{}"))
+            .mockResolvedValueOnce(jsonResponse({ id: "p", name: "n", status: "PROVISIONING" }));
+        await makeClient().createPod({ name: "n", imageName: "img", computeType: "CPU", cpuFlavorIds: ["cpu5c", "cpu3c"], cpuFlavorPriority: "custom", cloudType: "ALL" });
+        expect([0, 1, 2, 3].map((n) => [call(n).body.cloud, call(n).body.cpu.id])).toEqual([
+            ["COMMUNITY", "cpu5c"], ["COMMUNITY", "cpu3c"], ["SECURE", "cpu5c"], ["SECURE", "cpu3c"],
+        ]);
+    });
+    it("createPod cloud ALL: an uncertain reply on COMMUNITY is not retried on SECURE", async () => {
+        mockFetch.mockResolvedValueOnce(errorResponse(502, "Bad Gateway"));
+        await expect(makeClient().createPod({ name: "n", imageName: "img", gpuTypeIds: ["X"], cloudType: "ALL" })).rejects.toThrow("502");
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+    it("isCreateRefusal: only 400/409, GraphQL error answers and local validation are refusals", async () => {
+        const { isCreateRefusal, RunPodRestError, CreateRefusedError, RunPodGraphQLError } = await import("../api.js");
+        expect(isCreateRefusal(new RunPodRestError("x", 400))).toBe(true);
+        expect(isCreateRefusal(new RunPodRestError("x", 409))).toBe(true);
+        expect(isCreateRefusal(new CreateRefusedError("x"))).toBe(true);
+        expect(isCreateRefusal(new RunPodGraphQLError("x"))).toBe(true);
+        for (const code of [422, 429, 500, 502, 503])
+            expect(isCreateRefusal(new RunPodRestError("x", code))).toBe(false);
+        expect(isCreateRefusal(new Error("request timed out"))).toBe(false);
+        expect(isCreateRefusal(new TypeError("fetch failed"))).toBe(false);
+        expect(isCreateRefusal(new SyntaxError("Unexpected token <"))).toBe(false);
+    });
     it("createPod (GPU) throws when gpuTypeIds is missing", async () => {
         await expect(makeClient().createPod({ name: "x", imageName: "img" })).rejects.toThrow(/gpuTypeIds/);
         expect(mockFetch).not.toHaveBeenCalled();
@@ -297,6 +355,11 @@ describe("parseDockerArgs (runpodctl ParseDockerArgs)", () => {
     it("shell-splits anything else into cmd", async () => {
         const { parseDockerArgs } = await import("../api.js");
         expect(parseDockerArgs(`python -u 'my app.py' --x "a b"`)).toEqual({ cmd: ["python", "-u", "my app.py", "--x", "a b"] });
+    });
+    it("takes cmd/entrypoint from JSON only when they are arrays; otherwise shell-splits the string", async () => {
+        const { parseDockerArgs } = await import("../api.js");
+        expect(parseDockerArgs('{"cmd":["a"],"entrypoint":"b"}')).toEqual({ cmd: ["a"], entrypoint: undefined });
+        expect(parseDockerArgs('{"cmd":"sleep 1"}')).toEqual({ cmd: ["{cmd:sleep 1}"] });
     });
     it("falls back to a whitespace split on unbalanced quotes", async () => {
         const { parseDockerArgs } = await import("../api.js");
@@ -502,6 +565,11 @@ describe("waitForPod", () => {
         const pendingPod = { id: "p1", name: "test", desiredStatus: "CREATED" };
         vi.spyOn(client, "getPod").mockResolvedValue(pendingPod);
         await expect(client.waitForPod("p1", 300, 100)).rejects.toThrow("did not become ready");
+    });
+    it("a RUNNING pod with no public SSH port times out with the billing / SECURE hint", async () => {
+        const client = makeClient();
+        vi.spyOn(client, "getPod").mockResolvedValue({ id: "p1", name: "t", desiredStatus: "RUNNING" });
+        await expect(client.waitForPod("p1", 300, 100)).rejects.toThrow("no public SSH port after 0.3s; pod p1 is still running and billing — delete_pod, or retry with cloudType SECURE");
     });
     it("retries when TCP is ready but authorized_keys not yet injected (auth_fail race)", async () => {
         // Regression: authorized_keys injected after SSH daemon starts — TCP open ≠ auth ready.

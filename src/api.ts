@@ -83,6 +83,22 @@ export class RunPodRestError extends Error {
   }
 }
 
+/** A create refused before anything was sent — no pod can exist. */
+export class CreateRefusedError extends Error {}
+
+/** GraphQL answered with errors and no data — the request was refused, nothing was created. */
+export class RunPodGraphQLError extends Error {}
+
+/**
+ * True only when a create definitely did not create a pod: a 400/409 refusal, a
+ * GraphQL error answer, or a local pre-send validation error. Anything else (timeout,
+ * 5xx, 429, unreadable 2xx, network error) may have created a billing pod.
+ */
+export function isCreateRefusal(e: unknown): boolean {
+  if (e instanceof CreateRefusedError || e instanceof RunPodGraphQLError) return true;
+  return e instanceof RunPodRestError && (e.status === 400 || e.status === 409);
+}
+
 /** A pod as REST v2 reports it (runpodctl internal/api/pods_v2.go v2Pod). */
 interface V2Pod {
   id: string;
@@ -195,8 +211,11 @@ function idSegment(id: string): string {
 export function parseDockerArgs(args: string): { cmd?: string[]; entrypoint?: string[] } {
   try {
     const parsed = JSON.parse(args);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return { cmd: parsed.cmd, entrypoint: parsed.entrypoint };
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (Array.isArray(parsed.cmd) || Array.isArray(parsed.entrypoint))) {
+      return {
+        cmd: Array.isArray(parsed.cmd) ? parsed.cmd : undefined,
+        entrypoint: Array.isArray(parsed.entrypoint) ? parsed.entrypoint : undefined,
+      };
     }
   } catch {
     // not JSON — shell-split below
@@ -317,7 +336,7 @@ export class RunPodClient {
           const uniqueMessages = [...new Set(json.errors.map((e) => e.message))];
           process.stderr.write(`RunPod GraphQL partial error (data still returned): ${uniqueMessages.join("; ")}\n`);
         } else {
-          throw new Error(`RunPod GraphQL: ${json.errors.map((e) => e.message).join(", ")}`);
+          throw new RunPodGraphQLError(`RunPod GraphQL: ${json.errors.map((e) => e.message).join(", ")}`);
         }
       }
       return json.data as T;
@@ -359,14 +378,15 @@ export class RunPodClient {
 
   /**
    * POST /pods with the v2 body (runpodctl podcreate_v2.go v2PodCreate / CreatePodV2).
-   * A CPU pod names exactly one flavor in v2, so the flavor list is walked here; only a
-   * 400/409 refusal moves on (anything else may mean a pod was created).
+   * A CPU pod names exactly one flavor in v2, so the flavor list is walked here, and
+   * cloudType "ALL" is tried as COMMUNITY then SECURE; only a refusal (isCreateRefusal)
+   * moves on — anything else may mean a pod was created.
    */
   async createPod(opts: CreatePodOptions): Promise<Pod> {
     const isCpu = opts.computeType === "CPU";
 
     if (opts.interruptible) {
-      throw new Error(
+      throw new CreateRefusedError(
         "createPod: REST v2 has no interruptible/spot field (runpodctl creates on-demand only). " +
           "Use spot with a bid (bidPerGpu / maxBidPerGpu) — that goes through GraphQL podRentInterruptable."
       );
@@ -383,9 +403,9 @@ export class RunPodClient {
       env,
       startSsh: true,
     };
-    // v2 takes SECURE or COMMUNITY; "ALL" is sent as no cloud constraint.
+    // v2 takes SECURE or COMMUNITY; "ALL" is expanded into both, community first.
     const cloud = opts.cloudType ?? "COMMUNITY";
-    if (cloud !== "ALL") body.cloud = cloud;
+    const clouds = cloud === "ALL" ? ["COMMUNITY", "SECURE"] : [cloud];
 
     // A network volume takes the pod volume's place; a CPU pod cannot have a pod
     // volume; a GPU pod volume is raised to v2's minimum (runpodctl V2Request).
@@ -406,26 +426,30 @@ export class RunPodClient {
     }
     if (opts.dataCenterIds?.length) body.dataCenterIds = opts.dataCenterIds;
 
+    let compute: Array<Record<string, unknown>>;
     if (!isCpu) {
       if (!opts.gpuTypeIds?.length) {
-        throw new Error("createPod requires gpuTypeIds for GPU pods (or set computeType: 'CPU')");
+        throw new CreateRefusedError("createPod requires gpuTypeIds for GPU pods (or set computeType: 'CPU')");
       }
       if (opts.gpuTypeIds.length > 1) {
-        throw new Error("createPod: REST v2 takes exactly one GPU type per create (gpu.id); loop over types instead");
+        throw new CreateRefusedError("createPod: REST v2 takes exactly one GPU type per create (gpu.id); loop over types instead");
       }
-      body.gpu = { id: opts.gpuTypeIds[0], count: opts.gpuCount ?? 1 };
-      return this.postPod(body);
+      compute = [{ gpu: { id: opts.gpuTypeIds[0], count: opts.gpuCount ?? 1 } }];
+    } else {
+      const vcpuCount = opts.vcpuCount ?? 2;
+      const flavors = await this.cpuFlavorOrder(opts.cpuFlavorIds, opts.cpuFlavorPriority, vcpuCount);
+      compute = flavors.map((id) => ({ cpu: { id, vcpuCount } }));
     }
 
-    const vcpuCount = opts.vcpuCount ?? 2;
-    const flavors = await this.cpuFlavorOrder(opts.cpuFlavorIds, opts.cpuFlavorPriority, vcpuCount);
-    let lastErr: unknown = new Error("createPod: no CPU flavors to try");
-    for (const id of flavors) {
-      try {
-        return await this.postPod({ ...body, cpu: { id, vcpuCount } });
-      } catch (e) {
-        if (!(e instanceof RunPodRestError) || (e.status !== 400 && e.status !== 409)) throw e;
-        lastErr = e;
+    let lastErr: unknown = new CreateRefusedError("createPod: no CPU flavors to try");
+    for (const c of clouds) {
+      for (const part of compute) {
+        try {
+          return await this.postPod({ ...body, cloud: c, ...part });
+        } catch (e) {
+          if (!isCreateRefusal(e)) throw e;
+          lastErr = e;
+        }
       }
     }
     throw lastErr;
@@ -686,8 +710,10 @@ export class RunPodClient {
     onProgress?: (message: string) => void
   ): Promise<Pod> {
     const start = Date.now();
+    let last: Pod | undefined;
     while (Date.now() - start < timeoutMs) {
       const pod = await this.getPod(podId);
+      last = pod;
       const elapsed = Math.round((Date.now() - start) / 1000);
       if (pod.desiredStatus === "RUNNING" && pod.publicIp && pod.portMappings?.["22"]) {
         onProgress?.(`[${elapsed}s] Pod RUNNING, probing SSH at ${pod.publicIp}:${pod.portMappings["22"]}...`);
@@ -705,6 +731,13 @@ export class RunPodClient {
         onProgress?.(`[${elapsed}s] Pod status: ${pod.desiredStatus}, waiting...`);
       }
       await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    if (last?.desiredStatus === "RUNNING" && !(last.publicIp && last.portMappings?.["22"])) {
+      // v2 cannot request a public IP; on COMMUNITY a pod may never get a public SSH port.
+      throw new Error(
+        `Pod ${podId} did not become ready: no public SSH port after ${timeoutMs / 1000}s; ` +
+          `pod ${podId} is still running and billing — delete_pod, or retry with cloudType SECURE`
+      );
     }
     throw new Error(`Pod ${podId} did not become ready within ${timeoutMs / 1000}s`);
   }
