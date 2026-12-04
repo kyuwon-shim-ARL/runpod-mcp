@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Fixed
 - REST calls ported from the dead `https://rest.runpod.io/v1` (NXDOMAIN — every REST tool failed
   with `fetch failed`) to `https://api.runpod.io/v2`, the base runpodctl v3.1.1 uses. Override with
