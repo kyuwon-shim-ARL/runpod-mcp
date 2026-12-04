@@ -70,14 +70,192 @@ export function spawnAsync(
   });
 }
 
-/** Normalize portMappings keys: "22/tcp" → "22", "22" → "22" */
-function normalizePorts(pm: Record<string, number> | undefined): Record<string, number> | undefined {
-  if (!pm) return pm;
-  const out: Record<string, number> = {};
-  for (const [k, v] of Object.entries(pm)) {
-    out[k.split("/")[0]] = v;
+/**
+ * RunPod REST control plane. rest.runpod.io/v1 is gone (NXDOMAIN); v2 is what
+ * runpodctl v3.1.1 uses (internal/api/client.go DefaultBaseURL).
+ */
+export const REST_BASE_URL = (process.env.RUNPOD_REST_URL || "https://api.runpod.io/v2").replace(/\/+$/, "");
+
+/** REST error carrying the HTTP status, so callers can tell a refusal (4xx) from a failure. */
+export class RunPodRestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
   }
-  return out;
+}
+
+/** A create refused before anything was sent — no pod can exist. */
+export class CreateRefusedError extends Error {}
+
+/** GraphQL answered with errors and no data — the request was refused, nothing was created. */
+export class RunPodGraphQLError extends Error {}
+
+/**
+ * True only when a create definitely did not create a pod: a 400/409 refusal, a
+ * GraphQL error answer, or a local pre-send validation error. Anything else (timeout,
+ * 5xx, 429, unreadable 2xx, network error) may have created a billing pod.
+ */
+export function isCreateRefusal(e: unknown): boolean {
+  if (e instanceof CreateRefusedError || e instanceof RunPodGraphQLError) return true;
+  return e instanceof RunPodRestError && (e.status === 400 || e.status === 409);
+}
+
+/** A pod as REST v2 reports it (runpodctl internal/api/pods_v2.go v2Pod). */
+interface V2Pod {
+  id: string;
+  name: string;
+  status: string;
+  image?: string;
+  gpu?: { id: string; count: number; vcpuCount?: number; memory?: number } | null;
+  cpu?: { id: string; vcpuCount?: number; memory?: number } | null;
+  disk?: number;
+  mounts?: {
+    persistent?: { size: number; path: string } | null;
+    network?: Array<{ volumeId: string; path: string }> | null;
+  };
+  ports?: string[];
+  cost?: number;
+  env?: Record<string, string>;
+  dataCenterId?: string;
+  runtime?: {
+    uptime?: number | null;
+    ports?: Array<{ ip: string | null; private: number; public: number | null; type: string }>;
+  } | null;
+}
+
+/** Smallest persistent pod volume v2 creates (runpodctl podcreate_v2.go MinPodVolumeInGb). */
+const MIN_POD_VOLUME_GB = 10;
+
+/**
+ * v2's observed status → the requested-state value the MCP has always reported as
+ * desiredStatus (runpodctl pods_v2.go legacyDesiredStatus).
+ */
+function legacyDesiredStatus(status: string): string {
+  const s = (status ?? "").toUpperCase();
+  return s === "PROVISIONING" || s === "STARTING" || s === "RUNNING" ? "RUNNING" : s;
+}
+
+/** Reachable from the internet (runpodctl pods_v2.go isPublicIP): not private, loopback, link-local or CGNAT. */
+function isPublicIp(ip: string): boolean {
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(ip);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  return true;
+}
+
+/** Map a v2 pod onto the MCP's Pod shape (field names callers already use). */
+function fromV2Pod(p: V2Pod, now: number = Date.now()): Pod {
+  const pod: Pod = {
+    id: p.id,
+    name: p.name,
+    desiredStatus: legacyDesiredStatus(p.status),
+    imageName: p.image,
+    containerDiskInGb: p.disk,
+    ports: p.ports,
+    costPerHr: p.cost,
+    env: p.env,
+  };
+  if (p.gpu) {
+    // v2 reports only the gpu type id; RunPod's type ids are the display names.
+    pod.gpu = { id: p.gpu.id, displayName: p.gpu.id, count: p.gpu.count };
+    pod.vcpuCount = p.gpu.vcpuCount;
+    pod.memoryInGb = p.gpu.memory;
+  } else if (p.cpu) {
+    pod.cpuFlavorId = p.cpu.id;
+    pod.vcpuCount = p.cpu.vcpuCount;
+    pod.memoryInGb = p.cpu.memory;
+  }
+  const persistent = p.mounts?.persistent;
+  const network = p.mounts?.network?.[0];
+  if (persistent) {
+    pod.volumeInGb = persistent.size;
+    pod.volumeMountPath = persistent.path;
+  }
+  if (network) {
+    pod.networkVolumeId = network.volumeId;
+    pod.volumeMountPath ??= network.path;
+  }
+  if (p.runtime) {
+    if (typeof p.runtime.uptime === "number") {
+      pod.lastStartedAt = new Date(now - p.runtime.uptime * 1000).toISOString();
+    }
+    // Published tcp ports on a public address — what v1 reported as publicIp/portMappings.
+    const tcp = (p.runtime.ports ?? []).filter(
+      (pt) => pt.type?.toLowerCase() === "tcp" && pt.ip && pt.public && isPublicIp(pt.ip)
+    );
+    if (tcp.length) {
+      pod.portMappings = Object.fromEntries(tcp.map((pt) => [String(pt.private), pt.public as number]));
+      pod.publicIp = (tcp.find((pt) => pt.private === 22) ?? tcp[0]).ip as string;
+    }
+  }
+  return pod;
+}
+
+/** Reject ids that would leave an empty or dot path segment (v2 redirects those to the collection). */
+function idSegment(id: string): string {
+  if (!id || id === "." || id === ".." || id.includes("/")) {
+    throw new Error(`invalid resource id ${JSON.stringify(id)}`);
+  }
+  return encodeURIComponent(id);
+}
+
+/**
+ * Docker args string → v2 cmd/entrypoint (runpodctl podcreate_v2.go ParseDockerArgs):
+ * a JSON {"cmd":[...],"entrypoint":[...]} object is used as-is, anything else is
+ * shell-split into cmd.
+ */
+export function parseDockerArgs(args: string): { cmd?: string[]; entrypoint?: string[] } {
+  try {
+    const parsed = JSON.parse(args);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (Array.isArray(parsed.cmd) || Array.isArray(parsed.entrypoint))) {
+      return {
+        cmd: Array.isArray(parsed.cmd) ? parsed.cmd : undefined,
+        entrypoint: Array.isArray(parsed.entrypoint) ? parsed.entrypoint : undefined,
+      };
+    }
+  } catch {
+    // not JSON — shell-split below
+  }
+  const tokens: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const ch = args[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < args.length) cur += args[++i];
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === "\\" && i + 1 < args.length) {
+      cur += args[++i];
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) tokens.push(cur);
+      cur = "";
+      inToken = false;
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  // unbalanced quotes: fall back to a whitespace split, as runpodctl does
+  if (quote) return { cmd: args.split(/\s+/).filter(Boolean) };
+  if (inToken) tokens.push(cur);
+  return { cmd: tokens };
+}
+
+/** Stock level rank (runpodctl gpu.go stockRank). */
+function stockRank(s: string | undefined): number {
+  const n = (s ?? "").trim().toLowerCase();
+  if (!n || ["none", "unavailable", "out of stock", "no stock"].includes(n)) return 0;
+  return ({ high: 4, medium: 3, low: 2 } as Record<string, number>)[n] ?? 1;
 }
 
 export class RunPodClient {
@@ -108,10 +286,13 @@ export class RunPodClient {
         },
         body: body ? JSON.stringify(body) : undefined,
         signal,
+        // A followed redirect can turn a write into a read reported as success
+        // (runpodctl client.go noRedirects); surface it as an error instead.
+        redirect: "manual",
       });
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`RunPod REST API ${method} ${path}: ${res.status} ${text}`);
+        throw new RunPodRestError(`RunPod REST API ${method} ${path}: ${res.status} ${text}`, res.status);
       }
       const raw = await res.text();
       if (!raw) return undefined as T;
@@ -155,7 +336,7 @@ export class RunPodClient {
           const uniqueMessages = [...new Set(json.errors.map((e) => e.message))];
           process.stderr.write(`RunPod GraphQL partial error (data still returned): ${uniqueMessages.join("; ")}\n`);
         } else {
-          throw new Error(`RunPod GraphQL: ${json.errors.map((e) => e.message).join(", ")}`);
+          throw new RunPodGraphQLError(`RunPod GraphQL: ${json.errors.map((e) => e.message).join(", ")}`);
         }
       }
       return json.data as T;
@@ -167,80 +348,162 @@ export class RunPodClient {
     }
   }
 
-  /** Normalize pod portMappings on read */
-  private normalizePod(pod: Pod): Pod {
-    return { ...pod, portMappings: normalizePorts(pod.portMappings) };
-  }
+  // ── Pod CRUD (REST v2) ──
 
-  // ── Pod CRUD ──
-
+  /** GET /pods, following v2's cursor pagination (runpodctl pods_v2.go listV2Pods, client.go getV2AllPages). */
   async listPods(): Promise<Pod[]> {
-    const pods = await this.restRequest<Pod[]>("GET", "/pods");
-    return pods.map((p) => this.normalizePod(p));
+    const pods: Pod[] = [];
+    const seen = new Set<string>();
+    let path = "/pods";
+    for (;;) {
+      const page = await this.restRequest<{
+        pods?: V2Pod[];
+        pagination?: { hasNextPage?: boolean; nextCursor?: string | null };
+      }>("GET", path);
+      for (const p of page.pods ?? []) pods.push(fromV2Pod(p));
+      if (!page.pagination?.hasNextPage) return pods;
+      const next = page.pagination.nextCursor;
+      if (!next) throw new Error("RunPod REST API GET /pods: more pages reported but no cursor to fetch them");
+      if (seen.has(next)) throw new Error(`RunPod REST API GET /pods: page cursor ${next} repeated`);
+      seen.add(next);
+      path = `/pods?cursor=${encodeURIComponent(next)}`;
+    }
   }
 
+  /** GET /pods/{id} (runpodctl pods.go GetPod). */
   async getPod(podId: string): Promise<Pod> {
-    const pod = await this.restRequest<Pod>("GET", `/pods/${podId}`);
-    return this.normalizePod(pod);
+    const pod = await this.restRequest<V2Pod>("GET", `/pods/${idSegment(podId)}`);
+    return fromV2Pod(pod);
   }
 
+  /**
+   * POST /pods with the v2 body (runpodctl podcreate_v2.go v2PodCreate / CreatePodV2).
+   * A CPU pod names exactly one flavor in v2, so the flavor list is walked here, and
+   * cloudType "ALL" is tried as COMMUNITY then SECURE; only a refusal (isCreateRefusal)
+   * moves on — anything else may mean a pod was created.
+   */
   async createPod(opts: CreatePodOptions): Promise<Pod> {
     const isCpu = opts.computeType === "CPU";
 
+    if (opts.interruptible) {
+      throw new CreateRefusedError(
+        "createPod: REST v2 has no interruptible/spot field (runpodctl creates on-demand only). " +
+          "Use spot with a bid (bidPerGpu / maxBidPerGpu) — that goes through GraphQL podRentInterruptable."
+      );
+    }
+
+    const env: Record<string, string> = { ...opts.env };
+    if (opts.sshPublicKey) env.SSH_PUBLIC_KEY = opts.sshPublicKey;
+
     const body: Record<string, unknown> = {
       name: opts.name,
-      imageName: opts.imageName,
-      interruptible: opts.interruptible ?? false,
-      containerDiskInGb: opts.containerDiskInGb ?? 50,
-      volumeInGb: opts.volumeInGb ?? 20,
-      volumeMountPath: opts.volumeMountPath ?? "/workspace",
+      image: opts.imageName,
+      disk: opts.containerDiskInGb ?? 50,
       ports: opts.ports ?? ["22/tcp"],
-      supportPublicIp: opts.supportPublicIp ?? true,
-      cloudType: opts.cloudType ?? "COMMUNITY",
-      env: { ...opts.env },
+      env,
+      startSsh: true,
     };
+    // v2 takes SECURE or COMMUNITY; "ALL" is expanded into both, community first.
+    const cloud = opts.cloudType ?? "COMMUNITY";
+    const clouds = cloud === "ALL" ? ["COMMUNITY", "SECURE"] : [cloud];
 
-    if (isCpu) {
-      body.computeType = "CPU";
-      body.vcpuCount = opts.vcpuCount ?? 2;
-      if (opts.cpuFlavorIds?.length) body.cpuFlavorIds = opts.cpuFlavorIds;
-      if (opts.cpuFlavorPriority) body.cpuFlavorPriority = opts.cpuFlavorPriority;
-    } else {
+    // A network volume takes the pod volume's place; a CPU pod cannot have a pod
+    // volume; a GPU pod volume is raised to v2's minimum (runpodctl V2Request).
+    const mountPath = opts.volumeMountPath ?? "/workspace";
+    const volumeInGb = opts.volumeInGb ?? 20;
+    if (opts.networkVolumeId) {
+      body.mounts = { network: [{ volumeId: opts.networkVolumeId, path: mountPath }] };
+    } else if (!isCpu && volumeInGb > 0) {
+      body.mounts = { persistent: { size: Math.max(volumeInGb, MIN_POD_VOLUME_GB), path: mountPath } };
+    }
+
+    if (opts.dockerStartCmd?.length) {
+      body.cmd = opts.dockerStartCmd;
+    } else if (opts.dockerArgs) {
+      const { cmd, entrypoint } = parseDockerArgs(opts.dockerArgs);
+      if (cmd?.length) body.cmd = cmd;
+      if (entrypoint?.length) body.entrypoint = entrypoint;
+    }
+    if (opts.dataCenterIds?.length) body.dataCenterIds = opts.dataCenterIds;
+
+    let compute: Array<Record<string, unknown>>;
+    if (!isCpu) {
       if (!opts.gpuTypeIds?.length) {
-        throw new Error("createPod requires gpuTypeIds for GPU pods (or set computeType: 'CPU')");
+        throw new CreateRefusedError("createPod requires gpuTypeIds for GPU pods (or set computeType: 'CPU')");
       }
-      body.gpuTypeIds = opts.gpuTypeIds;
-      body.gpuCount = opts.gpuCount ?? 1;
+      if (opts.gpuTypeIds.length > 1) {
+        throw new CreateRefusedError("createPod: REST v2 takes exactly one GPU type per create (gpu.id); loop over types instead");
+      }
+      compute = [{ gpu: { id: opts.gpuTypeIds[0], count: opts.gpuCount ?? 1 } }];
+    } else {
+      const vcpuCount = opts.vcpuCount ?? 2;
+      const flavors = await this.cpuFlavorOrder(opts.cpuFlavorIds, opts.cpuFlavorPriority, vcpuCount);
+      compute = flavors.map((id) => ({ cpu: { id, vcpuCount } }));
     }
 
-    if (opts.sshPublicKey) {
-      (body.env as Record<string, string>).SSH_PUBLIC_KEY = opts.sshPublicKey;
+    let lastErr: unknown = new CreateRefusedError("createPod: no CPU flavors to try");
+    for (const c of clouds) {
+      for (const part of compute) {
+        try {
+          return await this.postPod({ ...body, cloud: c, ...part });
+        } catch (e) {
+          if (!isCreateRefusal(e)) throw e;
+          lastErr = e;
+        }
+      }
     }
-    if (opts.networkVolumeId) body.networkVolumeId = opts.networkVolumeId;
-    if (opts.dockerArgs) body.dockerArgs = opts.dockerArgs;
-    if (opts.dockerStartCmd) body.dockerStartCmd = opts.dockerStartCmd;
-    if (opts.dataCenterIds) body.dataCenterIds = opts.dataCenterIds;
-
-    const pod = await this.restRequest<Pod>("POST", "/pods", body, { timeoutMs: 60_000 });
-    return this.normalizePod(pod);
+    throw lastErr;
   }
 
+  private async postPod(body: Record<string, unknown>): Promise<Pod> {
+    const pod = await this.restRequest<V2Pod>("POST", "/pods", body, { timeoutMs: 60_000 });
+    if (!pod?.id) {
+      throw new Error("RunPod REST API POST /pods: create accepted but the reply carried no pod id — check list_pods before retrying");
+    }
+    return fromV2Pod(pod);
+  }
+
+  /**
+   * CPU flavors to try, in order. "custom" (or no priority) keeps the caller's order;
+   * "availability" (or no list) orders by GET /catalog/cpus stock, most available first
+   * (runpodctl podcreate_v2.go cpuFlavorsByStock).
+   */
+  private async cpuFlavorOrder(
+    requested: string[] | undefined,
+    priority: "availability" | "custom" | undefined,
+    vcpuCount: number
+  ): Promise<string[]> {
+    if (requested?.length && priority !== "availability") return requested;
+    const resp = await this.restRequest<{ cpus?: Array<{ id: string; availability?: string }> }>(
+      "GET",
+      `/catalog/cpus?include=AVAILABILITY&product=POD&vcpuCount=${vcpuCount}`
+    );
+    const rank = new Map((resp.cpus ?? []).map((c) => [c.id, stockRank(c.availability)]));
+    const pool = requested?.length ? [...requested] : (resp.cpus ?? []).map((c) => c.id);
+    return pool.sort((a, b) => (rank.get(b) ?? 0) - (rank.get(a) ?? 0));
+  }
+
+  /** DELETE /pods/{id} (runpodctl pods.go DeletePod). */
   async deletePod(podId: string): Promise<void> {
-    await this.restRequest<unknown>("DELETE", `/pods/${podId}`);
+    await this.restRequest<unknown>("DELETE", `/pods/${idSegment(podId)}`);
   }
 
-  // ── Pod Lifecycle ──
+  // ── Pod Lifecycle: POST /pods/{id}/action {"action": ...} (runpodctl pods.go podAction) ──
+
+  private podAction(podId: string, action: "stop" | "start" | "restart"): Promise<unknown> {
+    return this.restRequest<unknown>("POST", `/pods/${idSegment(podId)}/action`, { action });
+  }
 
   async stopPod(podId: string): Promise<unknown> {
-    return this.restRequest<unknown>("POST", `/pods/${podId}/stop`);
+    return this.podAction(podId, "stop");
   }
 
   async startPod(podId: string): Promise<unknown> {
-    return this.restRequest<unknown>("POST", `/pods/${podId}/start`);
+    return this.podAction(podId, "start");
   }
 
   async restartPod(podId: string): Promise<unknown> {
-    return this.restRequest<unknown>("POST", `/pods/${podId}/restart`);
+    return this.podAction(podId, "restart");
   }
 
   // ── Spot Instances (GraphQL with variables) ──
@@ -355,7 +618,8 @@ export class RunPodClient {
   }
 
   async deleteNetworkVolume(volumeId: string): Promise<void> {
-    await this.restRequest<unknown>("DELETE", `/networkvolumes/${volumeId}`);
+    // runpodctl volumes.go DeleteNetworkVolume
+    await this.restRequest<unknown>("DELETE", `/network-volumes/${idSegment(volumeId)}`);
   }
 
   // ── SSH Helpers (return args arrays for spawn, not shell strings) ──
@@ -446,8 +710,10 @@ export class RunPodClient {
     onProgress?: (message: string) => void
   ): Promise<Pod> {
     const start = Date.now();
+    let last: Pod | undefined;
     while (Date.now() - start < timeoutMs) {
       const pod = await this.getPod(podId);
+      last = pod;
       const elapsed = Math.round((Date.now() - start) / 1000);
       if (pod.desiredStatus === "RUNNING" && pod.publicIp && pod.portMappings?.["22"]) {
         onProgress?.(`[${elapsed}s] Pod RUNNING, probing SSH at ${pod.publicIp}:${pod.portMappings["22"]}...`);
@@ -465,6 +731,13 @@ export class RunPodClient {
         onProgress?.(`[${elapsed}s] Pod status: ${pod.desiredStatus}, waiting...`);
       }
       await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    if (last?.desiredStatus === "RUNNING" && !(last.publicIp && last.portMappings?.["22"])) {
+      // v2 cannot request a public IP; on COMMUNITY a pod may never get a public SSH port.
+      throw new Error(
+        `Pod ${podId} did not become ready: no public SSH port after ${timeoutMs / 1000}s; ` +
+          `pod ${podId} is still running and billing — delete_pod, or retry with cloudType SECURE`
+      );
     }
     throw new Error(`Pod ${podId} did not become ready within ${timeoutMs / 1000}s`);
   }

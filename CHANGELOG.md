@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- REST calls ported from the dead `https://rest.runpod.io/v1` (NXDOMAIN — every REST tool failed
+  with `fetch failed`) to `https://api.runpod.io/v2`, the base runpodctl v3.1.1 uses. Override with
+  `RUNPOD_REST_URL`. Paths, bodies and response parsing follow runpodctl's v2 client: pod actions are
+  `POST /pods/{id}/action {"action": ...}`, create sends `image`/`gpu{id,count}`/`cpu{id,vcpuCount}`/
+  `disk`/`mounts`/`cloud`, network volume delete is `DELETE /network-volumes/{id}`, list follows cursor
+  pagination. v2 responses are mapped back onto the existing `Pod` fields. Not mappable in v2:
+  `interruptible` without a bid (now refused — use a spot bid, which goes through GraphQL),
+  `supportPublicIp` (dropped), `lastStatusChange` (absent).
+- `create_pod_auto` no longer retries an uncertain create. Its DC/GPU and CPU DC fallback loops move on
+  only after a definite refusal (`isCreateRefusal`: REST 400/409, a GraphQL error answer, or a local
+  pre-send `CreateRefusedError`). A timeout, 5xx, 429, unreadable reply or network error stops the loop
+  with "create outcome uncertain for pod <name> (<cause>) — a pod may already be billing; check
+  list_pods before retrying" plus any pod already carrying that name.
+- `cloudType: "ALL"` is sent as COMMUNITY, then SECURE on a refusal only (v2 takes one cloud).
+- `wait_for_pod`: a RUNNING pod that never gets a public SSH port now times out with "no public SSH port
+  after N s; pod <id> is still running and billing — delete_pod, or retry with cloudType SECURE".
+  `create_pod`/`create_pod_auto` descriptions note that COMMUNITY pods may get no public SSH port.
+- `create_pod_auto` CPU pods: the result states that CPU pods have no pod volume on v2 (/workspace is
+  container disk, lost on stop); with a network volume, an explicit `volumeInGb` is reported as ignored.
+- `cleanup_stale_pods`: v2 has no status-change time, so EXITED pods are listed for manual review
+  (id, name, cost/hr) instead of "No stale pods found"; nothing is auto-deleted.
+- `gpu_cost_compare` labels pricing "on-demand (spot not detectable on v2)"; the `spot` parameter
+  descriptions say spot without a bid price is refused. `parseDockerArgs` takes `cmd`/`entrypoint` from
+  JSON only when they are arrays.
 - `getRsyncArgs`: replaced the tar-only `--no-same-owner`/`--no-same-group` with rsync's real
   `--no-owner`/`--no-group`. Every `upload_files`/`download_files` call aborted with
   `rsync: --no-same-group: unknown option` (the earlier EXP-046 fix removed only one of the two).

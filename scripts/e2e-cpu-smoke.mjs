@@ -4,7 +4,7 @@
 //
 // Run: RUNPOD_API_KEY=... node scripts/e2e-cpu-smoke.mjs
 
-import { RunPodClient } from "../dist/api.js";
+import { RunPodClient, REST_BASE_URL } from "../dist/api.js";
 
 if (!process.env.RUNPOD_API_KEY) {
   console.error("RUNPOD_API_KEY not set");
@@ -13,7 +13,7 @@ if (!process.env.RUNPOD_API_KEY) {
 
 const c = new RunPodClient({
   apiKey: process.env.RUNPOD_API_KEY,
-  restBaseUrl: "https://rest.runpod.io/v1",
+  restBaseUrl: REST_BASE_URL,
   graphqlUrl: "https://api.runpod.io/graphql",
 });
 

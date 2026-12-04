@@ -17,7 +17,7 @@
  * Cron example (every 5 min):
  *   *​/5 * * * * RUNPOD_API_KEY=rp_xxx node /path/to/dist/watchdog.js >> /var/log/runpod-watchdog.log 2>&1
  */
-import { RunPodClient, spawnAsync } from "./api.js";
+import { RunPodClient, spawnAsync, REST_BASE_URL } from "./api.js";
 import { parseNvidiaSmiOutput, labelVramUsage } from "./gpu-utils.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -265,7 +265,7 @@ async function main() {
 
   const client = new RunPodClient({
     apiKey,
-    restBaseUrl: "https://rest.runpod.io/v1",
+    restBaseUrl: REST_BASE_URL,
     graphqlUrl: "https://api.runpod.io/graphql",
     sshKeyPath: process.env.SSH_KEY_PATH,
   });
