@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cost-safety` skill: ships the COST SAFETY RULES to plugin installs, which never load the repo's
+  `CLAUDE.md`. A test keeps the skill's copy identical to `CLAUDE.md`'s section.
+
 ## [0.6.0] - 2026-12-05
 
 ### Fixed

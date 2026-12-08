@@ -137,7 +137,7 @@ This server is built for **GPU cost optimization and operational control** — n
 
 ### Key differentiator: GPU waste prevention
 
-Claude Code reads the [GPU Management Protocol](CLAUDE.md) and proactively:
+Claude Code reads the [GPU Management Protocol](CLAUDE.md) and proactively follows it. Plugin installs do not load `CLAUDE.md`, so the cost safety rules also ship as the [`cost-safety` skill](skills/cost-safety/SKILL.md). In practice Claude:
 1. Checks GPU utilization after training starts (`gpu_health_check`)
 2. Recommends batch size increases for underutilized GPUs
 3. Suggests cheaper GPU alternatives via `gpu_cost_compare`
