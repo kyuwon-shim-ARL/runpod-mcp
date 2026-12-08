@@ -1,5 +1,7 @@
 # runpod-mcp: Claude Code Project Instructions
 
+<!-- 아래 COST SAFETY RULES 절을 고치면 skills/cost-safety/SKILL.md 에도 그대로 옮긴다. 플러그인 설치자에게는 이 파일이 아니라 그 스킬이 전달된다(src/__tests__/cost-safety-skill.test.ts 가 일치를 검사). -->
+
 ## COST SAFETY RULES (최우선 적용 — 다른 규칙보다 상위)
 
 GPU 시간 = 돈. 훈련에만 써야 한다.
