@@ -1,6 +1,6 @@
 {
   "name": "runpod-mcp",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "RunPod GPU pod management - full lifecycle, SSH execution, file transfer, and intelligent GPU selection",
   "author": {
     "name": "Kyuwon Shim",
